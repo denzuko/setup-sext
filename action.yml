@@ -1,0 +1,93 @@
+name: 'Setup sext'
+description: >-
+  Install the sext Common Lisp AST-dump tool (denzuko/sext) for use by
+  later steps -- installs Roswell and qlot, then builds sext from
+  source and puts the resulting binary on PATH. There's no tagged
+  sext release or pre-built binary artifact yet (see denzuko/sext
+  issue #7), so this always builds from source; the build is cached
+  by resolved commit SHA to avoid rebuilding on every run.
+author: 'Dwight Spencer <denzuko@dapla.net>'
+branding:
+  icon: 'terminal'
+  color: 'purple'
+
+inputs:
+  version:
+    description: 'sext git ref to build (branch, tag, or commit SHA)'
+    required: false
+    default: 'develop'
+
+outputs:
+  sext-path:
+    description: 'Absolute path to the installed sext binary'
+    value: ${{ steps.install.outputs.sext-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Roswell
+      shell: bash
+      run: |
+        if ! command -v ros >/dev/null 2>&1; then
+          curl -fsSL https://raw.githubusercontent.com/roswell/roswell/release/scripts/install-for-ci.sh -o /tmp/install-ros.sh
+          CI=true sh /tmp/install-ros.sh
+        fi
+        echo "$HOME/.roswell/bin" >> "$GITHUB_PATH"
+
+    - name: Install qlot
+      shell: bash
+      run: |
+        export PATH="$HOME/.roswell/bin:$PATH"
+        if ! command -v qlot >/dev/null 2>&1; then
+          ros install fukamachi/qlot
+        fi
+
+    - name: Resolve version to a commit SHA (for a stable cache key)
+      id: resolve
+      shell: bash
+      run: |
+        sha=$(git ls-remote https://github.com/denzuko/sext.git "${{ inputs.version }}" | cut -f1)
+        # Falls through to the literal input if ls-remote found nothing,
+        # e.g. INPUTS.VERSION was already a commit SHA rather than a
+        # branch/tag name (ls-remote only resolves refs, not arbitrary
+        # commits not at the tip of a ref).
+        if [ -z "$sha" ]; then sha="${{ inputs.version }}"; fi
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+    - name: Cache built sext binary
+      id: cache-sext
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/setup-sext/sext
+        key: setup-sext-bin-${{ runner.os }}-${{ steps.resolve.outputs.sha }}
+
+    - name: Clone and build sext
+      if: steps.cache-sext.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        export PATH="$HOME/.roswell/bin:$PATH"
+        rm -rf /tmp/sext-build
+        git clone --depth 1 --branch "${{ inputs.version }}" https://github.com/denzuko/sext.git /tmp/sext-build || \
+          { git clone https://github.com/denzuko/sext.git /tmp/sext-build && \
+            git -C /tmp/sext-build checkout "${{ inputs.version }}"; }
+        cd /tmp/sext-build
+        qlot install
+        qlot exec ros build roswell/sext.ros
+        mkdir -p "$HOME/.cache/setup-sext"
+        cp roswell/sext "$HOME/.cache/setup-sext/sext"
+
+    - name: Install sext onto PATH
+      id: install
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.local/bin"
+        cp "$HOME/.cache/setup-sext/sext" "$HOME/.local/bin/sext"
+        chmod +x "$HOME/.local/bin/sext"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        echo "sext-path=$HOME/.local/bin/sext" >> "$GITHUB_OUTPUT"
+
+    - name: Verify install
+      shell: bash
+      run: |
+        export PATH="$HOME/.local/bin:$PATH"
+        sext --help
